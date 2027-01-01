@@ -1,0 +1,1 @@
+"""InfraSentinel inventory service."""
