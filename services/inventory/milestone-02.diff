@@ -1,0 +1,231 @@
+diff --git a/README.md b/README.md
+index bff7ef0..62c9b12 100644
+--- a/README.md
++++ b/README.md
+@@ -9,4 +9,28 @@ in distributed applications.
+ 
+ ## Status
+ 
+-Under development — Phase 01.
++Under development. Milestone 02 adds the Inventory microservice.
++
++## Inventory service
++
++`GET /health` reports service health. `GET /inventory/{sku}` returns the SKU,
++product name, and available quantity. The read-only stock contains `SKU-001`
++(Laptop, 10), `SKU-002` (Keyboard, 25), and `SKU-003` (Monitor, 0). A known SKU
++with zero stock returns HTTP 200. Unknown SKUs return HTTP 404.
++
++Build and run the Python 3.12 runtime image from the repository root.
++
++```sh
++docker build --target runtime -t infrasentinel-inventory services/inventory
++docker run --rm -d --name infrasentinel-inventory -p 127.0.0.1:8002:8000 infrasentinel-inventory
++curl --retry 10 --retry-connrefused --retry-delay 1 -i http://127.0.0.1:8002/health
++curl -i http://127.0.0.1:8002/inventory/SKU-001
++docker stop infrasentinel-inventory
++```
++
++Build and run the automated tests in a separate container.
++
++```sh
++docker build --target test -t infrasentinel-inventory-test services/inventory
++docker run --rm --network none infrasentinel-inventory-test
++```
+diff --git a/services/inventory/.dockerignore b/services/inventory/.dockerignore
+new file mode 100644
+index 0000000..575b83c
+--- /dev/null
++++ b/services/inventory/.dockerignore
+@@ -0,0 +1,7 @@
++**/__pycache__/
++**/*.py[cod]
++.venv/
++.pytest_cache/
++.coverage
++.env
++.env.*
+diff --git a/services/inventory/Dockerfile b/services/inventory/Dockerfile
+new file mode 100644
+index 0000000..83acce6
+--- /dev/null
++++ b/services/inventory/Dockerfile
+@@ -0,0 +1,25 @@
++FROM python:3.12-slim AS base
++
++ENV PATH="/opt/venv/bin:$PATH" \
++    PYTHONDONTWRITEBYTECODE=1 \
++    PYTHONUNBUFFERED=1
++WORKDIR /service
++
++RUN python -m venv /opt/venv
++COPY requirements.txt ./
++RUN python -m pip install --no-cache-dir -r requirements.txt
++
++COPY app ./app
++
++FROM base AS test
++
++COPY requirements-dev.txt ./
++RUN python -m pip install --no-cache-dir -r requirements-dev.txt
++COPY tests ./tests
++CMD ["python", "-m", "pytest", "-q"]
++
++FROM base AS runtime
++
++USER 10001:10001
++EXPOSE 8000
++CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+diff --git a/services/inventory/app/__init__.py b/services/inventory/app/__init__.py
+new file mode 100644
+index 0000000..313d7ad
+--- /dev/null
++++ b/services/inventory/app/__init__.py
+@@ -0,0 +1 @@
++"""InfraSentinel inventory service."""
+diff --git a/services/inventory/app/main.py b/services/inventory/app/main.py
+new file mode 100644
+index 0000000..b2681b9
+--- /dev/null
++++ b/services/inventory/app/main.py
+@@ -0,0 +1,22 @@
++from fastapi import FastAPI, HTTPException, status
++
++from .schemas import InventoryItem
++from .stock import get_stock_item
++
++app = FastAPI(title="InfraSentinel Inventory")
++
++
++@app.get("/health")
++async def health() -> dict[str, str]:
++    return {"status": "ok", "service": "inventory"}
++
++
++@app.get("/inventory/{sku}", response_model=InventoryItem)
++async def inventory_by_sku(sku: str) -> InventoryItem:
++    item = get_stock_item(sku)
++    if item is None:
++        raise HTTPException(
++            status_code=status.HTTP_404_NOT_FOUND,
++            detail=f"Unknown inventory SKU: {sku}",
++        )
++    return item
+diff --git a/services/inventory/app/schemas.py b/services/inventory/app/schemas.py
+new file mode 100644
+index 0000000..e118541
+--- /dev/null
++++ b/services/inventory/app/schemas.py
+@@ -0,0 +1,9 @@
++from pydantic import BaseModel, ConfigDict, Field
++
++
++class InventoryItem(BaseModel):
++    model_config = ConfigDict(frozen=True)
++
++    sku: str
++    name: str
++    available_quantity: int = Field(ge=0)
+diff --git a/services/inventory/app/stock.py b/services/inventory/app/stock.py
+new file mode 100644
+index 0000000..31aff3a
+--- /dev/null
++++ b/services/inventory/app/stock.py
+@@ -0,0 +1,15 @@
++from types import MappingProxyType
++
++from .schemas import InventoryItem
++
++_STOCK = MappingProxyType(
++    {
++        "SKU-001": InventoryItem(sku="SKU-001", name="Laptop", available_quantity=10),
++        "SKU-002": InventoryItem(sku="SKU-002", name="Keyboard", available_quantity=25),
++        "SKU-003": InventoryItem(sku="SKU-003", name="Monitor", available_quantity=0),
++    }
++)
++
++
++def get_stock_item(sku: str) -> InventoryItem | None:
++    return _STOCK.get(sku)
+diff --git a/services/inventory/requirements-dev.txt b/services/inventory/requirements-dev.txt
+new file mode 100644
+index 0000000..527a310
+--- /dev/null
++++ b/services/inventory/requirements-dev.txt
+@@ -0,0 +1,3 @@
++-r requirements.txt
++httpx2==2.18.4
++pytest==9.2.0
+diff --git a/services/inventory/requirements.txt b/services/inventory/requirements.txt
+new file mode 100644
+index 0000000..7624d0f
+--- /dev/null
++++ b/services/inventory/requirements.txt
+@@ -0,0 +1,3 @@
++fastapi==0.170.9
++pydantic==2.14.4
++uvicorn==0.58.0
+diff --git a/services/inventory/tests/test_inventory.py b/services/inventory/tests/test_inventory.py
+new file mode 100644
+index 0000000..812bd3d
+--- /dev/null
++++ b/services/inventory/tests/test_inventory.py
+@@ -0,0 +1,58 @@
++import pytest
++from fastapi.testclient import TestClient
++
++from app.main import app
++
++client = TestClient(app)
++
++
++def test_health() -> None:
++    response = client.get("/health")
++
++    assert response.status_code == 200
++    assert response.json() == {"status": "ok", "service": "inventory"}
++
++
++@pytest.mark.parametrize(
++    ("sku", "name", "quantity"),
++    [("SKU-001", "Laptop", 10), ("SKU-002", "Keyboard", 25)],
++)
++def test_inventory_lookup(sku: str, name: str, quantity: int) -> None:
++    response = client.get(f"/inventory/{sku}")
++
++    assert response.status_code == 200
++    assert response.json() == {"sku": sku, "name": name, "available_quantity": quantity}
++
++
++def test_unknown_sku() -> None:
++    response = client.get("/inventory/SKU-999")
++
++    assert response.status_code == 404
++    assert response.json() == {"detail": "Unknown inventory SKU: SKU-999"}
++
++
++def test_zero_stock() -> None:
++    response = client.get("/inventory/SKU-003")
++
++    assert response.status_code == 200
++    assert response.json() == {"sku": "SKU-003", "name": "Monitor", "available_quantity": 0}
++
++
++def test_inventory_response_schema() -> None:
++    response = client.get("/openapi.json")
++
++    assert response.status_code == 200
++    openapi = response.json()
++    route = openapi["paths"]["/inventory/{sku}"]["get"]
++    response_schema = route["responses"]["200"]["content"]["application/json"]["schema"]
++    assert response_schema["$ref"] == "#/components/schemas/InventoryItem"
++
++    schema = openapi["components"]["schemas"]["InventoryItem"]
++    assert schema["type"] == "object"
++    assert set(schema["required"]) == {"sku", "name", "available_quantity"}
++    assert {field: entry["type"] for field, entry in schema["properties"].items()} == {
++        "sku": "string",
++        "name": "string",
++        "available_quantity": "integer",
++    }
++    assert schema["properties"]["available_quantity"]["minimum"] == 0
