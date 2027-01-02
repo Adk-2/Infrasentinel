@@ -9,7 +9,76 @@ in distributed applications.
 
 ## Status
 
-Under development. Milestone 02 adds Inventory. Milestone 03 adds Orders and PostgreSQL persistence. Milestone 04 adds the API Gateway.
+Under development. Milestone 02 adds Inventory. Milestone 03 adds Orders and PostgreSQL persistence. Milestone 04 adds the API Gateway. Milestone 05 runs the full stack with Docker Compose.
+
+## Run with Docker Compose
+
+From the repository root, copy the configuration template if `.env` does not
+exist. Open `.env` locally and set a nonempty `POSTGRES_PASSWORD`. Git ignores
+`.env`. For passwords containing `$`, use single quotes in the dotenv file to
+keep the value literal.
+
+```sh
+test -e .env || cp .env.example .env
+```
+
+Validate the configuration without rendering interpolated values, then build
+and wait for the four services to become healthy.
+
+```sh
+docker compose config --quiet
+docker compose up -d --build --wait
+docker compose ps
+docker compose logs
+```
+
+The Gateway binds to `127.0.0.1:8001` by default. Inventory, Orders, and
+PostgreSQL communicate over the project network by service name. Each Compose
+project has its own network and PostgreSQL volume. To run another project from
+the same checkout, give it a distinct name with `docker compose -p <project>`
+and set a distinct `GATEWAY_HOST_PORT`.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `POSTGRES_PASSWORD` | Required | Shared by PostgreSQL and Orders |
+| `POSTGRES_DB`, `POSTGRES_USER` | `orders`, `orders` | PostgreSQL database and user |
+| `GATEWAY_HOST_PORT` | `8001` | Gateway localhost port. Set `0` to let Docker choose a free port and find it with `docker compose port gateway 8000` |
+| `GATEWAY_TIMEOUT_SECONDS`, `INVENTORY_TIMEOUT_SECONDS` | `15`, `2` | Gateway and Orders HTTPX timeouts in seconds |
+| `POSTGRES_CONNECT_TIMEOUT_SECONDS`, `POSTGRES_STATEMENT_TIMEOUT_MS` | `3`, `5000` | PostgreSQL connect timeout in seconds and statement timeout in milliseconds |
+
+Compose starts Orders after Inventory's `/health` and PostgreSQL's authenticated
+`SELECT 1` over TCP succeed. It starts the Gateway after Inventory and Orders
+are healthy. Orders uses `/ready` to check PostgreSQL. The Gateway uses `/health`
+for liveness.
+
+```sh
+curl -i http://127.0.0.1:8001/health
+curl -i http://127.0.0.1:8001/inventory/SKU-001
+curl -i http://127.0.0.1:8001/orders -H 'Content-Type: application/json' \
+  -d '{"sku":"SKU-001","quantity":2}'
+```
+
+Retrieve the returned `id` with `GET /orders/{id}`. `docker compose down` removes
+this project's containers and network and retains its PostgreSQL volume. The next
+`up` reuses that volume. `docker compose down -v` also removes the project's
+volume and deletes its stored orders. PostgreSQL runs `services/orders/sql` when
+initializing an empty volume. Changing the database settings in `.env` applies
+to initial database creation on an empty volume.
+
+While the stack is running, `docker stats --no-stream $(docker compose ps -q)`
+shows a point-in-time CPU and memory sample for the four project containers.
+This measures runtime usage after builds. The values vary with traffic and
+health checks.
+
+Run the repeatable Compose verification with Python 3.11 or newer and Docker
+Compose. The script uses its own project, generated password, host port, and
+database volume. It checks health and port bindings, creates an order, verifies
+persistence after `down` and `up`, prints a resource snapshot, and removes its
+temporary project resources.
+
+```sh
+python3 tests/verify_compose.py
+```
 
 ## API Gateway
 
