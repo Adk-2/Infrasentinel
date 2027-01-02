@@ -1,0 +1,86 @@
+x-healthcheck: &healthcheck
+  interval: 2s
+  timeout: 3s
+  retries: 20
+  start_period: 5s
+
+services:
+  gateway:
+    build:
+      context: ./services/gateway
+      target: runtime
+    environment:
+      INVENTORY_URL: http://inventory:8000
+      ORDERS_URL: http://orders:8000
+      GATEWAY_TIMEOUT_SECONDS: ${GATEWAY_TIMEOUT_SECONDS:-15}
+    ports:
+      - target: 8000
+        published: "${GATEWAY_HOST_PORT:-8001}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    depends_on:
+      inventory:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+    networks: [infrasentinel]
+
+  inventory:
+    build:
+      context: ./services/inventory
+      target: runtime
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+    networks: [infrasentinel]
+
+  orders:
+    build:
+      context: ./services/orders
+      target: runtime
+    environment:
+      INVENTORY_URL: http://inventory:8000
+      INVENTORY_TIMEOUT_SECONDS: ${INVENTORY_TIMEOUT_SECONDS:-2}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-orders}
+      POSTGRES_USER: ${POSTGRES_USER:-orders}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a nonempty POSTGRES_PASSWORD in .env or the shell}
+      POSTGRES_CONNECT_TIMEOUT_SECONDS: ${POSTGRES_CONNECT_TIMEOUT_SECONDS:-3}
+      POSTGRES_STATEMENT_TIMEOUT_MS: ${POSTGRES_STATEMENT_TIMEOUT_MS:-5000}
+    depends_on:
+      inventory:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=2).close()"]
+    networks: [infrasentinel]
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-orders}
+      POSTGRES_USER: ${POSTGRES_USER:-orders}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a nonempty POSTGRES_PASSWORD in .env or the shell}
+    healthcheck:
+      <<: *healthcheck
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$$POSTGRES_USER"
+          -d "$$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atqc 'SELECT 1'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./services/orders/sql:/docker-entrypoint-initdb.d:ro
+    networks: [infrasentinel]
+
+networks:
+  infrasentinel:
+
+volumes:
+  postgres_data:
