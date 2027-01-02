@@ -9,7 +9,105 @@ in distributed applications.
 
 ## Status
 
-Under development. Milestone 02 adds Inventory. Milestone 03 adds Orders and PostgreSQL persistence.
+Under development. Milestone 02 adds Inventory. Milestone 03 adds Orders and PostgreSQL persistence. Milestone 04 adds the API Gateway.
+
+## API Gateway
+
+The Gateway is the entry point to Inventory and Orders. It uses one reusable
+HTTPX client. Orders owns request validation, stock checks, and PostgreSQL writes.
+
+| Gateway route | Call path |
+| --- | --- |
+| `GET /health` | Gateway liveness response |
+| `GET /inventory/{sku}` | Gateway → Inventory stock lookup |
+| `POST /orders` | Gateway → Orders → Inventory stock check → PostgreSQL commit |
+| `GET /orders/{id}` | Gateway → Orders → PostgreSQL lookup |
+
+The Gateway forwards the order request body and its `Content-Type`. It preserves
+documented downstream statuses and JSON bodies, including validation errors. A
+Gateway connection failure returns `503` with `{"detail":"Downstream service unavailable"}`.
+A Gateway timeout returns `504` with `{"detail":"Downstream request timed out"}`.
+An unexpected status or invalid response returns `502` with
+`{"detail":"Invalid downstream response"}`. Successful Inventory responses must
+match the requested SKU and provide a nonnegative quantity. Successful Order
+responses must include a UUID, positive quantity, `accepted` status, and a
+timezone-aware creation timestamp. Redirects are treated as unexpected statuses.
+The Gateway does not retry POSTs.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `INVENTORY_URL` | `http://inventory:8000` | Inventory base URL |
+| `ORDERS_URL` | `http://orders:8000` | Orders base URL |
+| `GATEWAY_TIMEOUT_SECONDS` | `15` | Positive timeout in seconds for each HTTPX connect, read, write, and pool operation |
+
+### Build and run the Gateway stack
+
+From the repository root, build the three runtime images. In this stack only the
+Gateway publishes a port, at `127.0.0.1:8001` mapped to container port `8000`.
+The commands below use a dedicated network and PostgreSQL volume.
+
+```bash
+docker build --target runtime -t infrasentinel-gateway services/gateway
+docker build --target runtime -t infrasentinel-inventory services/inventory
+docker build --target runtime -t infrasentinel-orders services/orders
+
+docker network create infrasentinel-gateway-local
+docker volume create infrasentinel-gateway-local-data
+read -rsp 'Local PostgreSQL password: ' gateway_local_password
+printf '\n'
+POSTGRES_PASSWORD="$gateway_local_password" docker run -d \
+  --name infrasentinel-gateway-local-db --network infrasentinel-gateway-local \
+  --network-alias postgres -e POSTGRES_DB=orders -e POSTGRES_USER=orders -e POSTGRES_PASSWORD \
+  -v infrasentinel-gateway-local-data:/var/lib/postgresql/data \
+  --mount "type=bind,source=$PWD/services/orders/sql,target=/docker-entrypoint-initdb.d,readonly" \
+  postgres:16-alpine
+docker run -d --name infrasentinel-gateway-local-inventory --network infrasentinel-gateway-local \
+  --network-alias inventory infrasentinel-inventory
+POSTGRES_PASSWORD="$gateway_local_password" docker run -d \
+  --name infrasentinel-gateway-local-orders --network infrasentinel-gateway-local \
+  --network-alias orders -e POSTGRES_PASSWORD infrasentinel-orders
+unset gateway_local_password
+docker run -d --name infrasentinel-gateway-local-api --network infrasentinel-gateway-local \
+  -p 127.0.0.1:8001:8000 infrasentinel-gateway
+
+curl --retry 10 --retry-connrefused --retry-delay 1 -i http://127.0.0.1:8001/health
+curl -i http://127.0.0.1:8001/inventory/SKU-001
+curl -i http://127.0.0.1:8001/orders -H 'Content-Type: application/json' \
+  -d '{"sku":"SKU-001","quantity":2}'
+```
+
+Use the returned `id` at `GET http://127.0.0.1:8001/orders/{id}`. Remove the
+manual containers and network with the following commands.
+
+```sh
+docker rm -f infrasentinel-gateway-local-api infrasentinel-gateway-local-orders \
+  infrasentinel-gateway-local-inventory infrasentinel-gateway-local-db
+docker network rm infrasentinel-gateway-local
+```
+
+The orders remain in `infrasentinel-gateway-local-data`. Remove that volume only
+to discard the local orders.
+
+### Gateway tests
+
+```sh
+docker build --target test -t infrasentinel-gateway-test services/gateway
+docker run --rm --network none infrasentinel-gateway-test
+python3 services/gateway/tests/verify_integration.py
+```
+
+The integration runner requires the three runtime images and a free localhost
+port `8001`. It starts the real services, verifies committed order creation and
+retrieval, exercises Gateway transport failures, and removes its temporary
+containers, network, and volume.
+
+### Gateway limitations
+
+- Routes forward JSON through fixed service URLs. The Gateway buffers request
+  and response bodies and does not forward arbitrary headers or query parameters.
+- `/health` reports Gateway liveness only. A timeout on order creation leaves the
+  outcome unknown to the caller. Retrying the POST can create an additional order.
+- Authentication and rate limiting are outside this milestone.
 
 ## Inventory service
 
